@@ -1,0 +1,539 @@
+// ╔══════════════════════════════════════════════════════════════╗
+// ║  WhatsApp Manager — Schema Prisma                          ║
+// ║  Convenção: snake_case tabelas, camelCase campos TS        ║
+// ║  Multi-tenant via organization_id em todas as tabelas      ║
+// ║  LGPD: soft delete (deletedAt) + audit_log                ║
+// ╚══════════════════════════════════════════════════════════════╝
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  // directUrl = env("DIRECT_URL")  // Descomentar se usar Supabase PgBouncer (pooler 6543 no url, direta 5432 aqui)
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 1. ORGANIZAÇÃO (Tenant Principal)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Cada organização é um tenant isolado no sistema.
+model Organization {
+  id        String   @id @default(uuid())
+  name      String
+  slug      String   @unique
+  plan      String   @default("free") // free | starter | pro | enterprise
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at") // Soft delete (LGPD)
+
+  // Configurações da organização
+  dailyAnalysisTime String @default("14:30") @map("daily_analysis_time") // HH:mm BRT
+
+  // Relações
+  users             User[]
+  whatsappAccounts  WhatsAppAccount[]
+  contacts          Contact[]
+  conversations     Conversation[]
+  messages          Message[]
+  scheduledMessages ScheduledMessage[]
+  messageTemplates  MessageTemplate[]
+  auditLogs              AuditLog[]
+  teams                  Team[]
+  conversationAnalyses   ConversationAnalysis[]
+  dailyAnalysisRuns      DailyAnalysisRun[]
+
+  @@map("organizations")
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 2. USUÁRIO
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Usuário do sistema, vinculado a uma organização.
+model User {
+  id             String   @id @default(uuid())
+  email          String   @unique
+  name           String
+  passwordHash   String   @map("password_hash")
+  role           UserRole @default(MEMBER)
+  isActive       Boolean  @default(true)
+  lastLoginAt    DateTime? @map("last_login_at")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+  deletedAt      DateTime? @map("deleted_at")
+
+  // Tenant
+  organizationId String       @map("organization_id")
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // Relações
+  auditLogs              AuditLog[]
+  scheduledMessages      ScheduledMessage[]
+  teams                  TeamMember[]
+  conversationAnalyses   ConversationAnalysis[]
+
+  @@index([organizationId])
+  @@index([email])
+  @@map("users")
+}
+
+enum UserRole {
+  OWNER   // Dono da organização
+  ADMIN   // Administrador
+  MEMBER  // Membro padrão
+  VIEWER  // Somente leitura
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// ENUM: PROVIDER WHATSAPP
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+enum WhatsAppProvider {
+  META  // Cloud API oficial (Business Manager)
+  ZAPI  // Z-API (não-oficial, QR Code)
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 3. CONTA WHATSAPP
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Conta WhatsApp vinculada a uma organização.
+/// Suporta múltiplos providers: META (Cloud API) e ZAPI (Z-API).
+/// O token de acesso é armazenado ENCRIPTADO (regra #7).
+model WhatsAppAccount {
+  id              String          @id @default(uuid())
+  provider        WhatsAppProvider @default(META)
+  phoneNumberId   String          @map("phone_number_id")
+  displayPhone    String          @map("display_phone") // Ex: +55 11 99999-9999
+  businessName    String?         @map("business_name")
+  accessTokenEnc  String          @map("access_token_enc") // Token encriptado (AES-256)
+  wabaId          String?         @map("waba_id") // WABA ID (Meta only)
+
+  // ── Campos Z-API ──
+  instanceId      String?         @map("instance_id")     // Z-API Instance ID
+  clientToken     String?         @map("client_token")     // Z-API Client Token (segurança webhook)
+
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+  deletedAt       DateTime? @map("deleted_at")
+
+  // Tenant
+  organizationId String       @map("organization_id")
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // Relações
+  conversations     Conversation[]
+  messages          Message[]
+  scheduledMessages ScheduledMessage[]
+  messageTemplates  MessageTemplate[]
+
+  @@unique([phoneNumberId, provider]) // Mesmo número pode existir em providers diferentes
+  @@index([organizationId])
+  @@index([instanceId])
+  @@map("whatsapp_accounts")
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 4. CONTATO
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Contato de WhatsApp de um cliente.
+/// opt_in é OBRIGATÓRIO antes de enviar mensagem proativa.
+model Contact {
+  id                   String    @id @default(uuid())
+  waId                 String    @map("wa_id") // Número WhatsApp (ex: 5511999999999)
+  name                 String?
+  email                String?
+  optedIn              Boolean   @default(false) @map("opted_in") // LGPD: consentimento
+  optedInAt            DateTime? @map("opted_in_at")
+  lastCustomerMsgAt    DateTime? @map("last_customer_message_at") // Para janela de 24h
+  tags                 String[]  @default([])
+  metadata             Json?     @default("{}") // Dados extras flexíveis
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+  deletedAt            DateTime? @map("deleted_at")
+
+  // Tenant
+  organizationId String       @map("organization_id")
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // Relações
+  conversations Conversation[]
+
+  @@unique([organizationId, waId]) // Um contato por org
+  @@index([organizationId])
+  @@index([waId])
+  @@map("contacts")
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 5. CONVERSA
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Thread de conversa entre a organização e um contato.
+model Conversation {
+  id               String             @id @default(uuid())
+  status           ConversationStatus @default(OPEN)
+  lastMessageAt    DateTime?          @map("last_message_at")
+  windowExpiresAt  DateTime?          @map("window_expires_at") // Janela 24h
+  assignedTo       String?            @map("assigned_to") // userId do atendente
+  isGroup          Boolean            @default(false) @map("is_group") // Flag desnormalizada de grupo
+  unreadCount      Int                @default(0) @map("unread_count") // Msgs inbound não lidas
+  createdAt        DateTime           @default(now()) @map("created_at")
+  updatedAt        DateTime           @updatedAt @map("updated_at")
+  deletedAt        DateTime?          @map("deleted_at")
+
+  // Tenant
+  organizationId String       @map("organization_id")
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // Relações
+  contactId         String          @map("contact_id")
+  contact           Contact         @relation(fields: [contactId], references: [id])
+  whatsappAccountId String          @map("whatsapp_account_id")
+  whatsappAccount   WhatsAppAccount @relation(fields: [whatsappAccountId], references: [id])
+  messages               Message[]
+  scheduledMessages      ScheduledMessage[]
+  conversationAnalyses   ConversationAnalysis[]
+
+  // Equipe atribuída (opcional)
+  teamId String? @map("team_id")
+  team   Team?   @relation(fields: [teamId], references: [id])
+
+  @@index([organizationId])
+  @@index([contactId])
+  @@index([status])
+  @@index([teamId])
+  @@index([isGroup])
+  @@map("conversations")
+}
+
+enum ConversationStatus {
+  OPEN
+  CLOSED
+  PENDING
+  ARCHIVED
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 6. MENSAGEM
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Mensagem individual numa conversa (enviada ou recebida).
+model Message {
+  id            String        @id @default(uuid())
+  waMessageId   String?       @unique @map("wa_message_id") // ID da Meta
+  direction     MsgDirection
+  type          MsgType       @default(TEXT)
+  content       Json          // { text, caption, mediaUrl, templateName, etc }
+  status        MsgStatus     @default(PENDING)
+  sentAt        DateTime?     @map("sent_at")
+  deliveredAt   DateTime?     @map("delivered_at")
+  readAt        DateTime?     @map("read_at")
+  failedReason  String?       @map("failed_reason")
+  createdAt     DateTime      @default(now()) @map("created_at")
+  updatedAt     DateTime      @updatedAt @map("updated_at")
+
+  // Tenant
+  organizationId String       @map("organization_id")
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // Relações
+  conversationId    String          @map("conversation_id")
+  conversation      Conversation    @relation(fields: [conversationId], references: [id])
+  whatsappAccountId String          @map("whatsapp_account_id")
+  whatsappAccount   WhatsAppAccount @relation(fields: [whatsappAccountId], references: [id])
+
+  @@index([organizationId])
+  @@index([conversationId])
+  @@index([waMessageId])
+  @@index([createdAt])
+  @@map("messages")
+}
+
+enum MsgDirection {
+  INBOUND   // Cliente → Empresa
+  OUTBOUND  // Empresa → Cliente
+}
+
+enum MsgType {
+  TEXT
+  IMAGE
+  VIDEO
+  AUDIO
+  DOCUMENT
+  STICKER
+  LOCATION
+  CONTACT
+  TEMPLATE
+  INTERACTIVE
+}
+
+enum MsgStatus {
+  PENDING
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 7. MENSAGEM AGENDADA (BullMQ)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Mensagem agendada para envio futuro via BullMQ.
+/// REGRA: Checa janela de 24h antes de enviar.
+model ScheduledMessage {
+  id            String          @id @default(uuid())
+  scheduledAt   DateTime        @map("scheduled_at")
+  status        ScheduleStatus  @default(PENDING)
+  type          MsgType         @default(TEXT)
+  content       Json            // Mesmo formato de Message.content
+  contactWaId   String          @map("contact_wa_id") // Destinatário
+  bullJobId     String?         @map("bull_job_id") // ID do job no BullMQ
+  processedAt   DateTime?       @map("processed_at")
+  failedReason  String?         @map("failed_reason")
+  cancelledAt   DateTime?       @map("cancelled_at")
+  createdAt     DateTime        @default(now()) @map("created_at")
+  updatedAt     DateTime        @updatedAt @map("updated_at")
+
+  // Tenant
+  organizationId    String          @map("organization_id")
+  organization      Organization    @relation(fields: [organizationId], references: [id])
+  whatsappAccountId String          @map("whatsapp_account_id")
+  whatsappAccount   WhatsAppAccount @relation(fields: [whatsappAccountId], references: [id])
+
+  // Contexto de conversa (opcional — para exibição inline)
+  conversationId    String?         @map("conversation_id")
+  conversation      Conversation?   @relation(fields: [conversationId], references: [id])
+
+  // Quem agendou (rastreabilidade)
+  createdById       String?         @map("created_by_id")
+  createdBy         User?           @relation(fields: [createdById], references: [id])
+
+  @@index([organizationId])
+  @@index([scheduledAt])
+  @@index([status])
+  @@index([conversationId])
+  @@index([contactWaId])
+  @@map("scheduled_messages")
+}
+
+enum ScheduleStatus {
+  PENDING
+  PROCESSING
+  SENT
+  FAILED
+  CANCELLED
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 8. TEMPLATE DE MENSAGEM (HSM)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Template de mensagem aprovado pela Meta (HSM).
+/// Obrigatório para enviar mensagens fora da janela de 24h.
+/// Sincronizado periodicamente com a API Meta.
+model MessageTemplate {
+  id            String              @id @default(uuid())
+  name          String              // Nome do template na Meta (ex: "hello_world")
+  language      String              // Código do idioma (ex: "pt_BR", "en_US")
+  category      TemplateCategory    @default(MARKETING)
+  status        TemplateStatus      @default(PENDING)
+  components    Json                @default("[]") // Header, Body, Footer, Buttons
+  waTemplateId  String?             @map("wa_template_id") // ID do template na Meta
+  rejectedReason String?            @map("rejected_reason")
+  qualityScore  String?             @map("quality_score") // GREEN, YELLOW, RED, UNKNOWN
+  lastSyncedAt  DateTime?           @map("last_synced_at")
+  createdAt     DateTime            @default(now()) @map("created_at")
+  updatedAt     DateTime            @updatedAt @map("updated_at")
+  deletedAt     DateTime?           @map("deleted_at")
+
+  // Tenant
+  organizationId    String          @map("organization_id")
+  organization      Organization    @relation(fields: [organizationId], references: [id])
+
+  // Conta WhatsApp vinculada (WABA)
+  whatsappAccountId String          @map("whatsapp_account_id")
+  whatsappAccount   WhatsAppAccount @relation(fields: [whatsappAccountId], references: [id])
+
+  @@unique([organizationId, whatsappAccountId, name, language])
+  @@index([organizationId])
+  @@index([whatsappAccountId])
+  @@index([status])
+  @@index([name])
+  @@map("message_templates")
+}
+
+enum TemplateCategory {
+  UTILITY
+  MARKETING
+  AUTHENTICATION
+}
+
+enum TemplateStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  PAUSED
+  DISABLED
+  IN_APPEAL
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 9. EQUIPES / GRUPOS DE ATENDENTES
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Grupo de atendentes (ex: Cível, Previdenciário, Trabalhista).
+/// Permite organizar membros em equipes temáticas.
+model Team {
+  id          String   @id @default(uuid())
+  name        String   // Ex: "Cível", "Previdenciário", "Trabalhista"
+  description String?
+  color       String?  @default("#25d366") // Cor para UI
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+  deletedAt   DateTime? @map("deleted_at")
+
+  // Tenant
+  organizationId String       @map("organization_id")
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // Relações
+  members       TeamMember[]
+  conversations Conversation[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId])
+  @@map("teams")
+}
+
+/// Tabela associativa N:N — User <-> Team
+model TeamMember {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+
+  teamId String @map("team_id")
+  team   Team   @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  userId String @map("user_id")
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([teamId, userId])
+  @@index([teamId])
+  @@index([userId])
+  @@map("team_members")
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 10. AUDIT LOG (LGPD Compliance)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Registra ações sensíveis para auditoria (LGPD Art. 37).
+/// NUNCA armazena PII diretamente — usa IDs de referência.
+model AuditLog {
+  id         String   @id @default(uuid())
+  action     String   // ex: "contact.create", "message.send", "user.login"
+  entityType String   @map("entity_type") // ex: "Contact", "Message"
+  entityId   String   @map("entity_id")
+  details    Json?    @default("{}") // Metadados da ação (SEM PII)
+  ipAddress  String?  @map("ip_address")
+  userAgent  String?  @map("user_agent")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  // Tenant
+  organizationId String       @map("organization_id")
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // Quem executou
+  userId String? @map("user_id")
+  user   User?   @relation(fields: [userId], references: [id])
+
+  @@index([organizationId])
+  @@index([action])
+  @@index([entityType, entityId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 12. ANÁLISE DE CONVERSA (IA)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Análise gerada por IA para uma conversa — base para timeline e insights.
+model ConversationAnalysis {
+  id              String   @id @default(uuid())
+  title           String   // Nome do contato/grupo no momento da análise
+  contentHtml     String   @map("content_html") @db.Text // Análise formatada em HTML
+  contentPlain    String   @map("content_plain") @db.Text // Versão plain text para busca
+  messageCount    Int      @map("message_count") // Quantidade de msgs analisadas
+  sentiment       String?  // positivo | neutro | negativo
+  periodStart     DateTime? @map("period_start") // Primeira msg do período
+  periodEnd       DateTime? @map("period_end") // Última msg do período
+  aiProvider      String?  @map("ai_provider") // groq, openai, anthropic
+  aiModel         String?  @map("ai_model") // modelo utilizado
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  // Tenant
+  organizationId String       @map("organization_id")
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // Conversa analisada
+  conversationId String       @map("conversation_id")
+  conversation   Conversation @relation(fields: [conversationId], references: [id])
+
+  // Quem solicitou
+  createdById    String       @map("created_by_id")
+  createdBy      User         @relation(fields: [createdById], references: [id])
+
+  @@index([organizationId])
+  @@index([conversationId])
+  @@index([createdAt])
+  @@index([sentiment])
+  @@index([organizationId, createdAt])
+  @@map("conversation_analyses")
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 13. LOG DE EXECUÇÃO DA ANÁLISE DIÁRIA
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Registro de cada execução da análise diária (cron ou manual).
+model DailyAnalysisRun {
+  id          String   @id @default(uuid())
+  status      String   @default("running") // running | completed | completed_with_errors | error
+  trigger     String   @default("cron") // cron | manual
+  total       Int      @default(0)
+  success     Int      @default(0)
+  failed      Int      @default(0)
+  startedAt   DateTime @default(now()) @map("started_at")
+  completedAt DateTime? @map("completed_at")
+  errorMessage String?  @map("error_message")
+
+  // Tenant
+  organizationId String @map("organization_id")
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // Itens individuais
+  items DailyAnalysisRunItem[]
+
+  @@index([organizationId])
+  @@index([organizationId, startedAt])
+  @@map("daily_analysis_runs")
+}
+
+/// Cada conversa processada dentro de uma execução da análise diária.
+model DailyAnalysisRunItem {
+  id              String   @id @default(uuid())
+  contactName     String   @map("contact_name")
+  status          String   @default("pending") // pending | success | error
+  errorMessage    String?  @map("error_message")
+  processedAt     DateTime? @map("processed_at")
+
+  // Run pai
+  runId String @map("run_id")
+  run   DailyAnalysisRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  // Conversa
+  conversationId String @map("conversation_id")
+
+  // Tenant (para queries diretas)
+  organizationId String @map("organization_id")
+
+  @@index([runId])
+  @@index([organizationId])
+  @@map("daily_analysis_run_items")
+}

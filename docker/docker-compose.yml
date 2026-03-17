@@ -1,0 +1,52 @@
+# ╔══════════════════════════════════════════════════╗
+# ║  WhatsApp Manager — Docker Compose (Dev)        ║
+# ║  Postgres 16 + Redis 7                          ║
+# ╚══════════════════════════════════════════════════╝
+#
+# Uso:
+#   docker compose -f docker/docker-compose.yml up -d
+#   ou: npm run docker:up (da raiz)
+
+version: "3.9"
+
+services:
+  # ──── PostgreSQL 16 ────
+  postgres:
+    image: postgres:16-alpine
+    container_name: wm-postgres
+    restart: unless-stopped
+    ports:
+      - "${DB_PORT:-5433}:5432"
+    environment:
+      POSTGRES_USER: ${DB_USER:-wm_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-wm_password}
+      POSTGRES_DB: ${DB_NAME:-whatsapp_manager}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-wm_user}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ──── Redis 7 ────
+  redis:
+    image: redis:7-alpine
+    container_name: wm-redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local

@@ -1,0 +1,51 @@
+# Dependências
+node_modules/
+.pnp/
+.pnp.js
+
+# Build
+dist/
+.next/
+out/
+build/
+*.tsbuildinfo
+
+# Prisma
+prisma/*.db
+prisma/*.db-journal
+
+# Ambiente (NUNCA commitar secrets)
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# IDE
+.vscode/settings.json
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Testes
+coverage/
+.nyc_output/
+
+# Docker volumes
+docker/data/
+
+# Turbo
+.turbo/
+
+# Misc
+*.tgz
+.cache/

@@ -1,0 +1,392 @@
+/**
+ * ConversationService — Gestão de conversas.
+ *
+ * Funcionalidades:
+ * - Listagem com filtros (status, atendente, busca)
+ * - Detalhe com mensagens paginadas
+ * - Assignment de atendentes
+ * - Transição de status (open, close, archive)
+ * - KPIs de conversas (open count, avg response time)
+ */
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  BadRequestException,
+} from '@nestjs/common';
+import { PrismaService } from '../../config/prisma.service';
+import { AuditLogService } from '../audit/audit.service';
+import type { ConversationFilterDto } from './dto/conversation-filter.dto';
+import type { AssignConversationDto } from './dto/assign-conversation.dto';
+import type { UpdateStatusDto } from './dto/update-status.dto';
+import type { PaginationDto } from '../../common/dto/pagination.dto';
+import { createPaginationMeta } from '../../common/dto/pagination.dto';
+
+/** Transições de status permitidas */
+const VALID_TRANSITIONS: Record<string, string[]> = {
+  OPEN: ['CLOSED', 'ARCHIVED'],
+  PENDING: ['OPEN', 'CLOSED'],
+  CLOSED: ['OPEN'],
+  ARCHIVED: ['OPEN'],
+};
+
+@Injectable()
+export class ConversationService {
+  private readonly logger = new Logger(ConversationService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditLog: AuditLogService,
+  ) {}
+
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // LISTAGEM
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  /**
+   * Lista conversas com filtros e paginação.
+   *
+   * Inclui dados do contato e última mensagem para
+   * renderizar a lista de conversas no frontend.
+   */
+  async findAll(
+    organizationId: string,
+    pagination: PaginationDto,
+    filters: ConversationFilterDto,
+  ) {
+    const where: Record<string, unknown> = {
+      organizationId,
+      deletedAt: null,
+    };
+
+    if (filters.status) {
+      where['status'] = filters.status;
+    }
+    if (filters.assignedTo) {
+      where['assignedTo'] = filters.assignedTo;
+    }
+    if (filters.whatsappAccountId) {
+      where['whatsappAccountId'] = filters.whatsappAccountId;
+    }
+    if (filters.search) {
+      where['contact'] = {
+        OR: [
+          { name: { contains: filters.search, mode: 'insensitive' } },
+          { waId: { contains: filters.search } },
+        ],
+      };
+    }
+
+    const [items, total] = await Promise.all([
+      this.prisma.conversation.findMany({
+        where,
+        include: {
+          contact: {
+            select: {
+              id: true,
+              waId: true,
+              name: true,
+              optedIn: true,
+              lastCustomerMsgAt: true,
+            },
+          },
+          whatsappAccount: {
+            select: {
+              id: true,
+              displayPhone: true,
+              businessName: true,
+            },
+          },
+          // Última mensagem para preview
+          messages: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            select: {
+              id: true,
+              type: true,
+              content: true,
+              direction: true,
+              status: true,
+              createdAt: true,
+            },
+          },
+        },
+        skip: pagination.skip,
+        take: pagination.limit,
+        orderBy: [
+          { lastMessageAt: { sort: 'desc', nulls: 'last' } },
+          { updatedAt: 'desc' },
+        ],
+      }),
+      this.prisma.conversation.count({ where }),
+    ]);
+
+    // Transformar para incluir lastMessage como campo direto
+    const mapped = items.map((conv) => {
+      const { messages, ...rest } = conv;
+      return {
+        ...rest,
+        lastMessage: messages[0] ?? null,
+      };
+    });
+
+    return {
+      items: mapped,
+      meta: createPaginationMeta(pagination.page, pagination.limit, total),
+    };
+  }
+
+  /**
+   * Detalhe de uma conversa com mensagens paginadas.
+   */
+  async findById(
+    organizationId: string,
+    conversationId: string,
+    messagePagination: PaginationDto,
+  ) {
+    const conversation = await this.prisma.conversation.findFirst({
+      where: { id: conversationId, organizationId, deletedAt: null },
+      include: {
+        contact: true,
+        whatsappAccount: {
+          select: {
+            id: true,
+            displayPhone: true,
+            businessName: true,
+            phoneNumberId: true,
+          },
+        },
+      },
+    });
+
+    if (!conversation) {
+      throw new NotFoundException({
+        code: 'CONVERSATION_NOT_FOUND',
+        message: 'Conversa não encontrada',
+      });
+    }
+
+    // Mensagens paginadas (mais recentes primeiro)
+    const [messages, totalMessages] = await Promise.all([
+      this.prisma.message.findMany({
+        where: { conversationId, organizationId },
+        orderBy: { createdAt: 'desc' },
+        skip: messagePagination.skip,
+        take: messagePagination.limit,
+      }),
+      this.prisma.message.count({
+        where: { conversationId, organizationId },
+      }),
+    ]);
+
+    return {
+      ...conversation,
+      messages: {
+        items: messages,
+        meta: createPaginationMeta(
+          totalMessages,
+          messagePagination.page,
+          messagePagination.limit,
+        ),
+      },
+    };
+  }
+
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // ASSIGNMENT
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  /**
+   * Atribui ou remove atendente de uma conversa.
+   *
+   * - Se assignedTo = UUID → valida existência do usuário na org
+   * - Se assignedTo = null → desatribui (volta para fila geral)
+   */
+  async assign(
+    organizationId: string,
+    conversationId: string,
+    dto: AssignConversationDto,
+    userId?: string,
+  ) {
+    const conversation = await this.findConversationOrFail(
+      organizationId,
+      conversationId,
+    );
+
+    // Validar que o atendente existe na organização
+    if (dto.assignedTo) {
+      const user = await this.prisma.user.findFirst({
+        where: {
+          id: dto.assignedTo,
+          organizationId,
+          isActive: true,
+          deletedAt: null,
+        },
+      });
+
+      if (!user) {
+        throw new NotFoundException({
+          code: 'ASSIGNEE_NOT_FOUND',
+          message: 'Atendente não encontrado na organização',
+        });
+      }
+    }
+
+    const updated = await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: {
+        assignedTo: dto.assignedTo ?? null,
+        // Se estava PENDING e foi atribuída, mover para OPEN
+        ...(conversation.status === 'PENDING' && dto.assignedTo
+          ? { status: 'OPEN' }
+          : {}),
+      },
+      include: { contact: true },
+    });
+
+    // Audit log (fire-and-forget)
+    this.auditLog.log({
+      organizationId,
+      userId: userId ?? undefined,
+      action: dto.assignedTo
+        ? 'conversation.assign'
+        : 'conversation.unassign',
+      entityType: 'Conversation',
+      entityId: conversationId,
+      details: {
+        previousAssignee: conversation.assignedTo,
+        newAssignee: dto.assignedTo ?? null,
+      },
+    });
+
+    this.logger.log(
+      `Conversa ${conversationId}: ${dto.assignedTo ? `atribuída a ${dto.assignedTo}` : 'desatribuída'}`,
+    );
+
+    return updated;
+  }
+
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // STATUS
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  /**
+   * Atualiza status de uma conversa.
+   *
+   * Valida transições de estado permitidas.
+   */
+  async updateStatus(
+    organizationId: string,
+    conversationId: string,
+    dto: UpdateStatusDto,
+    userId?: string,
+  ) {
+    const conversation = await this.findConversationOrFail(
+      organizationId,
+      conversationId,
+    );
+
+    const currentStatus = conversation.status;
+    const newStatus = dto.status;
+
+    // Validar transição
+    const allowed = VALID_TRANSITIONS[currentStatus];
+    if (!allowed?.includes(newStatus)) {
+      throw new BadRequestException({
+        code: 'INVALID_STATUS_TRANSITION',
+        message: `Transição ${currentStatus} → ${newStatus} não é permitida`,
+        details: {
+          currentStatus,
+          requestedStatus: newStatus,
+          allowedTransitions: allowed ?? [],
+        },
+      });
+    }
+
+    const updated = await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: { status: newStatus },
+      include: { contact: true },
+    });
+
+    // Audit log (fire-and-forget)
+    this.auditLog.log({
+      organizationId,
+      userId: userId ?? undefined,
+      action: `conversation.${newStatus.toLowerCase()}`,
+      entityType: 'Conversation',
+      entityId: conversationId,
+      details: { previousStatus: currentStatus, newStatus },
+    });
+
+    this.logger.log(
+      `Conversa ${conversationId}: ${currentStatus} → ${newStatus}`,
+    );
+
+    return updated;
+  }
+
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // KPIs
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  /**
+   * Retorna métricas agregadas das conversas.
+   *
+   * KPIs:
+   * - total, open, closed, pending, archived
+   * - unassigned (sem atendente)
+   * - avgMessagesPerConversation
+   */
+  async getStats(organizationId: string) {
+    const baseWhere = { organizationId, deletedAt: null };
+
+    const [total, open, closed, pending, archived, unassigned] =
+      await Promise.all([
+        this.prisma.conversation.count({ where: baseWhere }),
+        this.prisma.conversation.count({
+          where: { ...baseWhere, status: 'OPEN' },
+        }),
+        this.prisma.conversation.count({
+          where: { ...baseWhere, status: 'CLOSED' },
+        }),
+        this.prisma.conversation.count({
+          where: { ...baseWhere, status: 'PENDING' },
+        }),
+        this.prisma.conversation.count({
+          where: { ...baseWhere, status: 'ARCHIVED' },
+        }),
+        this.prisma.conversation.count({
+          where: { ...baseWhere, assignedTo: null, status: { in: ['OPEN', 'PENDING'] } },
+        }),
+      ]);
+
+    return {
+      total,
+      byStatus: { open, closed, pending, archived },
+      unassigned,
+    };
+  }
+
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // HELPERS
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  private async findConversationOrFail(
+    organizationId: string,
+    conversationId: string,
+  ) {
+    const conversation = await this.prisma.conversation.findFirst({
+      where: { id: conversationId, organizationId, deletedAt: null },
+    });
+
+    if (!conversation) {
+      throw new NotFoundException({
+        code: 'CONVERSATION_NOT_FOUND',
+        message: 'Conversa não encontrada',
+      });
+    }
+
+    return conversation;
+  }
+}

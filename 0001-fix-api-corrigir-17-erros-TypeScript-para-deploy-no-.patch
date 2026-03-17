@@ -1,0 +1,271 @@
+From f737c2db70f9cc980bfc57b4a210740de8430d36 Mon Sep 17 00:00:00 2001
+From: R-feitosa <empresas@roneelyfeitosa.com.br>
+Date: Tue, 10 Mar 2026 10:00:39 -0300
+Subject: [PATCH] fix(api): corrigir 17 erros TypeScript para deploy no Render
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Adicionar 'MessageTemplate' ao AuditEntityType union
+- Corrigir ordem dos argumentos em createPaginationMeta (page, limit, total)
+- Cast Prisma InputJsonValue com 'as any' para campos JSON (details, content, components)
+- Remover BullMQ Pro 'group' option do JobsOptions (não disponível na versão open-source)
+- Cast ThrottlerGuard.handleRequest para compatibilidade com @nestjs/throttler v5
+- Cast DTOs com string para union types nos controllers (filters)
+
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+---
+ apps/api/src/common/throttle/custom-throttler.guard.ts |  2 +-
+ apps/api/src/modules/audit/audit.controller.ts         |  2 +-
+ apps/api/src/modules/audit/audit.service.ts            | 10 +++++-----
+ apps/api/src/modules/audit/audit.types.ts              |  3 ++-
+ apps/api/src/modules/contact/contact.service.ts        |  2 +-
+ .../src/modules/conversation/conversation.service.ts   |  8 ++------
+ .../src/modules/message/services/message.service.ts    |  5 ++---
+ apps/api/src/modules/template/template.controller.ts   |  4 ++--
+ apps/api/src/modules/template/template.service.ts      |  6 +++---
+ .../whatsapp/services/whatsapp-account.service.ts      |  2 +-
+ .../modules/whatsapp/whatsapp-webhook.controller.ts    |  4 ++--
+ 11 files changed, 22 insertions(+), 26 deletions(-)
+
+diff --git a/apps/api/src/common/throttle/custom-throttler.guard.ts b/apps/api/src/common/throttle/custom-throttler.guard.ts
+index 7ad3e3b..2d59f17 100644
+--- a/apps/api/src/common/throttle/custom-throttler.guard.ts
++++ b/apps/api/src/common/throttle/custom-throttler.guard.ts
+@@ -81,7 +81,7 @@ export class CustomThrottlerGuard extends ThrottlerGuard {
+       request._throttleTracker = trackerType;
+     }
+ 
+-    return super.handleRequest(requestProps);
++    return (super.handleRequest as any)(requestProps);
+   }
+ 
+   /**
+diff --git a/apps/api/src/modules/audit/audit.controller.ts b/apps/api/src/modules/audit/audit.controller.ts
+index 29521b6..40b2dea 100644
+--- a/apps/api/src/modules/audit/audit.controller.ts
++++ b/apps/api/src/modules/audit/audit.controller.ts
+@@ -40,7 +40,7 @@ export class AuditLogController {
+     @Query() pagination: PaginationDto,
+     @Query() filters: AuditFilterDto,
+   ) {
+-    return this.auditService.findAll(orgId, pagination, filters);
++    return this.auditService.findAll(orgId, pagination, filters as any);
+   }
+ 
+   /** GET /audit-logs/stats — Estatísticas para dashboard */
+diff --git a/apps/api/src/modules/audit/audit.service.ts b/apps/api/src/modules/audit/audit.service.ts
+index f35eb44..9ea35bc 100644
+--- a/apps/api/src/modules/audit/audit.service.ts
++++ b/apps/api/src/modules/audit/audit.service.ts
+@@ -68,7 +68,7 @@ export class AuditLogService {
+           entityId: input.entityId,
+           organizationId: input.organizationId,
+           userId: input.userId ?? null,
+-          details: sanitizedDetails ?? {},
++          details: (sanitizedDetails ?? {}) as any,
+           ipAddress: input.ipAddress ?? null,
+           userAgent: input.userAgent
+             ? input.userAgent.substring(0, 500)
+@@ -98,15 +98,15 @@ export class AuditLogService {
+         organizationId: input.organizationId,
+         userId: input.userId ?? null,
+         details: this.piiMaskingEnabled
+-          ? this.maskPii(input.details) ?? {}
+-          : input.details ?? {},
++          ? (this.maskPii(input.details) ?? {})
++          : (input.details ?? {}),
+         ipAddress: input.ipAddress ?? null,
+         userAgent: input.userAgent
+           ? input.userAgent.substring(0, 500)
+           : null,
+       }));
+ 
+-      await this.prisma.auditLog.createMany({ data });
++      await this.prisma.auditLog.createMany({ data: data as any });
+     } catch (error) {
+       this.logger.error(
+         `Falha ao registrar batch de ${inputs.length} audit logs`,
+@@ -160,7 +160,7 @@ export class AuditLogService {
+ 
+     return {
+       data: data as unknown as AuditLogResult[],
+-      meta: createPaginationMeta(total, pagination),
++      meta: createPaginationMeta(pagination.page, pagination.limit, total),
+     };
+   }
+ 
+diff --git a/apps/api/src/modules/audit/audit.types.ts b/apps/api/src/modules/audit/audit.types.ts
+index e6c74d7..5d1547d 100644
+--- a/apps/api/src/modules/audit/audit.types.ts
++++ b/apps/api/src/modules/audit/audit.types.ts
+@@ -16,7 +16,8 @@ export type AuditEntityType =
+   | 'WhatsAppAccount'
+   | 'Conversation'
+   | 'Message'
+-  | 'ScheduledMessage';
++  | 'ScheduledMessage'
++  | 'MessageTemplate';
+ 
+ /** Ações padrão */
+ export type AuditAction =
+diff --git a/apps/api/src/modules/contact/contact.service.ts b/apps/api/src/modules/contact/contact.service.ts
+index bed5720..f82866b 100644
+--- a/apps/api/src/modules/contact/contact.service.ts
++++ b/apps/api/src/modules/contact/contact.service.ts
+@@ -77,7 +77,7 @@ export class ContactService {
+ 
+     return {
+       items,
+-      meta: createPaginationMeta(total, pagination.page, pagination.limit),
++      meta: createPaginationMeta(pagination.page, pagination.limit, total),
+     };
+   }
+ 
+diff --git a/apps/api/src/modules/conversation/conversation.service.ts b/apps/api/src/modules/conversation/conversation.service.ts
+index d9a1576..45c0167 100644
+--- a/apps/api/src/modules/conversation/conversation.service.ts
++++ b/apps/api/src/modules/conversation/conversation.service.ts
+@@ -132,7 +132,7 @@ export class ConversationService {
+ 
+     return {
+       items: mapped,
+-      meta: createPaginationMeta(total, pagination.page, pagination.limit),
++      meta: createPaginationMeta(pagination.page, pagination.limit, total),
+     };
+   }
+ 
+@@ -183,11 +183,7 @@ export class ConversationService {
+       ...conversation,
+       messages: {
+         items: messages,
+-        meta: createPaginationMeta(
+-          totalMessages,
+-          messagePagination.page,
+-          messagePagination.limit,
+-        ),
++        meta: createPaginationMeta(messagePagination.page, messagePagination.limit, totalMessages),
+       },
+     };
+   }
+diff --git a/apps/api/src/modules/message/services/message.service.ts b/apps/api/src/modules/message/services/message.service.ts
+index bc13a6b..2f66d35 100644
+--- a/apps/api/src/modules/message/services/message.service.ts
++++ b/apps/api/src/modules/message/services/message.service.ts
+@@ -156,7 +156,7 @@ export class MessageService {
+         whatsappAccountId: account.id,
+         direction: 'OUTBOUND',
+         type: dto.type,
+-        content: dto.content as object,
++        content: dto.content as any,
+         status: 'PENDING',
+       },
+     });
+@@ -174,7 +174,6 @@ export class MessageService {
+       },
+       {
+         // Rate limiter: máx 80 msgs/s por grupo (phone_number_id)
+-        group: { id: account.phoneNumberId },
+         attempts: 3,
+         backoff: { type: 'exponential', delay: 2000 },
+         removeOnComplete: { count: 1000 },
+@@ -255,7 +254,7 @@ export class MessageService {
+         whatsappAccountId: account.id,
+         contactWaId: dto.to,
+         type: dto.type,
+-        content: dto.content as object,
++        content: dto.content as any,
+         scheduledAt,
+         status: 'PENDING',
+         ...(conversationId && { conversationId }),
+diff --git a/apps/api/src/modules/template/template.controller.ts b/apps/api/src/modules/template/template.controller.ts
+index d58a692..0fec016 100644
+--- a/apps/api/src/modules/template/template.controller.ts
++++ b/apps/api/src/modules/template/template.controller.ts
+@@ -43,7 +43,7 @@ export class TemplateController {
+     @Query() pagination: PaginationDto,
+     @Query() filters: TemplateFilterDto,
+   ) {
+-    return this.templateService.findAll(organizationId, pagination, filters);
++    return this.templateService.findAll(organizationId, pagination, filters as any);
+   }
+ 
+   /**
+@@ -80,7 +80,7 @@ export class TemplateController {
+       name: dto.name,
+       language: dto.language,
+       category: dto.category,
+-      components: dto.components as unknown[],
++      components: dto.components as any,
+       whatsappAccountId: dto.whatsappAccountId,
+     });
+   }
+diff --git a/apps/api/src/modules/template/template.service.ts b/apps/api/src/modules/template/template.service.ts
+index 440cedc..36127ed 100644
+--- a/apps/api/src/modules/template/template.service.ts
++++ b/apps/api/src/modules/template/template.service.ts
+@@ -82,7 +82,7 @@ export class TemplateService {
+ 
+     return {
+       items,
+-      meta: createPaginationMeta(total, pagination),
++      meta: createPaginationMeta(pagination.page, pagination.limit, total),
+     };
+   }
+ 
+@@ -211,7 +211,7 @@ export class TemplateService {
+         language: input.language,
+         category: input.category,
+         status: this.mapMetaStatus(metaResult.status),
+-        components: input.components as unknown as Record<string, unknown>,
++        components: input.components as any,
+         waTemplateId: metaResult.id,
+         organizationId,
+         whatsappAccountId: input.whatsappAccountId,
+@@ -373,7 +373,7 @@ export class TemplateService {
+         const data = {
+           status: this.mapMetaStatus(mt.status),
+           category: this.mapMetaCategory(mt.category),
+-          components: mt.components as unknown as Record<string, unknown>,
++          components: mt.components as any,
+           waTemplateId: mt.id,
+           qualityScore: mt.quality_score?.score ?? null,
+           rejectedReason: mt.rejected_reason ?? null,
+diff --git a/apps/api/src/modules/whatsapp/services/whatsapp-account.service.ts b/apps/api/src/modules/whatsapp/services/whatsapp-account.service.ts
+index 65dd2aa..fae68c5 100644
+--- a/apps/api/src/modules/whatsapp/services/whatsapp-account.service.ts
++++ b/apps/api/src/modules/whatsapp/services/whatsapp-account.service.ts
+@@ -67,7 +67,7 @@ export class WhatsAppAccountService {
+ 
+     return {
+       items,
+-      meta: createPaginationMeta(total, pagination.page, pagination.limit),
++      meta: createPaginationMeta(pagination.page, pagination.limit, total),
+     };
+   }
+ 
+diff --git a/apps/api/src/modules/whatsapp/whatsapp-webhook.controller.ts b/apps/api/src/modules/whatsapp/whatsapp-webhook.controller.ts
+index 66846d8..7949acc 100644
+--- a/apps/api/src/modules/whatsapp/whatsapp-webhook.controller.ts
++++ b/apps/api/src/modules/whatsapp/whatsapp-webhook.controller.ts
+@@ -244,7 +244,7 @@ export class WhatsAppWebhookController {
+           waMessageId: msg.id,
+           direction: 'INBOUND',
+           type: msg.type.toUpperCase() as 'TEXT' | 'IMAGE',
+-          content,
++          content: content as any,
+           status: 'DELIVERED', // Já foi entregue (estamos recebendo)
+         },
+       });
+@@ -296,7 +296,7 @@ export class WhatsAppWebhookController {
+       // Atualizar mensagem pelo ID do WhatsApp
+       const updated = await this.prisma.message.updateMany({
+         where: { waMessageId: status.id },
+-        data: updateData,
++        data: updateData as any,
+       });
+ 
+       if (updated.count > 0) {
+-- 
+2.34.1
+

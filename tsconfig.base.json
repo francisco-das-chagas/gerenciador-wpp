@@ -1,0 +1,40 @@
+{
+  "compilerOptions": {
+    /* ──── Strict Mode (regra inegociável #1) ──── */
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "forceConsistentCasingInFileNames": true,
+
+    /* ──── Módulos ──── */
+    "target": "ES2022",
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+
+    /* ──── Emissão ──── */
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "removeComments": false,
+    "emitDecoratorMetadata": true,
+    "experimentalDecorators": true,
+
+    /* ──── Caminhos ──── */
+    "baseUrl": ".",
+    "paths": {
+      "@wm/shared": ["packages/shared/src"],
+      "@wm/shared/*": ["packages/shared/src/*"],
+      "@wm/ai": ["packages/ai/src"],
+      "@wm/ai/*": ["packages/ai/src/*"]
+    },
+
+    /* ──── Qualidade ──── */
+    "skipLibCheck": true,
+    "incremental": true
+  },
+  "exclude": ["node_modules", "dist", ".next"]
+}
