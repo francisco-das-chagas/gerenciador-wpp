@@ -14,8 +14,8 @@ import {
   IsObject,
   IsOptional,
   Matches,
-  IsUUID,
-} from 'class-validator';
+  IsUUID
+} from 'class-validator'
 
 /** Tipos de mensagem permitidos para envio */
 export enum SendMessageType {
@@ -24,28 +24,28 @@ export enum SendMessageType {
   VIDEO = 'VIDEO',
   AUDIO = 'AUDIO',
   DOCUMENT = 'DOCUMENT',
-  TEMPLATE = 'TEMPLATE',
+  TEMPLATE = 'TEMPLATE'
 }
 
 export class SendMessageDto {
   /** ID da conta WhatsApp remetente */
   @IsUUID()
   @IsNotEmpty()
-  whatsappAccountId!: string;
+  whatsappAccountId!: string
 
   /** Número WhatsApp do destinatário (ex: 5511999999999) */
   @IsString()
   @IsNotEmpty()
   @Matches(/^\d{10,15}$/, {
-    message: 'Número WhatsApp deve conter apenas dígitos (10-15 caracteres)',
+    message: 'Número WhatsApp deve conter apenas dígitos (10-15 caracteres)'
   })
-  to!: string;
+  to!: string
 
   /** Tipo da mensagem */
   @IsEnum(SendMessageType, {
-    message: `Tipo deve ser: ${Object.values(SendMessageType).join(', ')}`,
+    message: `Tipo deve ser: ${Object.values(SendMessageType).join(', ')}`
   })
-  type!: SendMessageType;
+  type!: SendMessageType
 
   /**
    * Conteúdo da mensagem — formato varia por tipo:
@@ -59,10 +59,18 @@ export class SendMessageDto {
    */
   @IsObject()
   @IsNotEmpty()
-  content!: Record<string, unknown>;
+  content!: Record<string, unknown>
 
   /** ID da conversa (opcional, cria automaticamente se não informado) */
   @IsUUID()
   @IsOptional()
-  conversationId?: string;
+  conversationId?: string
+
+  /**
+   * ID da mensagem que está sendo respondida (opcional).
+   * Liberado para permitir o envio pelo frontend sem gerar erro 400.
+   */
+  @IsString()
+  @IsOptional()
+  quotedMessageId?: string
 }
